@@ -1,38 +1,31 @@
 /*
- * X (Twitter) 时间线去广告 — Quantumult X script-response-body
+ * X (Twitter) 时间线去广告 — Quantumult X script-response-body（诊断增强版）
  *
- * 来源整合（均为网上现成方案）:
- *  - gist kevinsun2017/x-adblock.js      Shadowrocket http-response 版
- *  - Greasy Fork #603911 "X Ads Cleaner" 判据最全
- *  - Greasy Fork #608615 "X Clean Feed"  uBO JSONPath 移植版
- *  - esunmo.com 数据层拦截实战（XHR responseText hook）
+ * 调试开关：DEBUG 为 true 时，命中时间线接口会弹通知，显示命中/解析/删除情况。
+ * 确认生效后把 DEBUG 改成 false 即可（改完需更新订阅资源或重新拉取脚本）。
  *
- * 原理: 推广推文与正常推文走同一套 GraphQL 接口，域名拦截无效；
- *       在响应 JSON 交给客户端前按 promoted 特征摘除条目，不进 DOM，
- *       因此不闪屏、不留空白、不破坏虚拟滚动。
- *
- * 用法: 配到 rewrite_local 的 script-response-body，见 x_timeline_rewrite.conf
- * 注意: 需 QX 成功解密 HTTPS（X 有证书绑定），否则脚本拿不到时间线响应。
+ * 判据来源：gist x-adblock.js / Greasy Fork #603911 #608615 / esunmo.com
  */
 
+var DEBUG = true;
+
 var OP_RE = /(HomeTimeline|HomeLatestTimeline|ListLatestTweetsTimeline|SearchTimeline|UserTweets|TweetDetail|BookmarksTimeline|LikesTimeline)/;
-
-// entryId 前缀: promoted-tweet- / ad-tweet- / sponsored-
 var AD_ID_RE = /^(promoted|ad[-_]|sponsored)/i;
-// 推广元数据字段名
 var AD_META_RE = /^(promoted_metadata|promotedMetadata|ad_metadata|adMetadata|advertising_metadata)$/i;
-// socialContext 文案标签（前缀匹配，避免误伤“XX 转推了”）
 var AD_SOCIAL_RE = /^(已推广|推广|广告|Promoted|Sponsored|Anzeige|プロモーション|홍보)/i;
-// clientEventInfo.component 前缀
 var AD_COMP_RE = /^(promoted|ad[-_]|sponsored)/i;
-
 var removed = 0;
+
+function notify(title, msg) {
+  if (DEBUG && typeof $notify === 'function') {
+    try { $notify(title, '', String(msg).slice(0, 140)); } catch (e) {}
+  }
+}
 
 function isPromotedId(id) {
   return typeof id === 'string' && AD_ID_RE.test(id);
 }
 
-// 递归查找推广标记；深度与节点数设上限，避免大 JSON 卡顿
 function hasPromotedMarker(root) {
   var seen = 0;
   function walk(node, depth) {
@@ -62,7 +55,6 @@ function hasPromotedMarker(root) {
   return walk(root, 0);
 }
 
-// 会话串 / 合集内的 items 同样过滤
 function filterItems(items) {
   if (!Array.isArray(items)) return items;
   return items.filter(function (it) {
@@ -90,7 +82,6 @@ function filterEntries(entries) {
   return out;
 }
 
-// 通用遍历:找到所有 entries 数组并过滤，不硬编码完整路径
 function walk(node, depth) {
   if (node === null || node === undefined) return;
   if (depth > 12 || typeof node !== 'object') return;
@@ -111,18 +102,35 @@ function walk(node, depth) {
 (function main() {
   var url = ($request && $request.url) || '';
   var body = ($response && $response.body) || '';
-  // 非时间线接口直接放行
+
+  // 只处理 GraphQL 时间线接口
   if (!OP_RE.test(url)) return $done({});
-  // 子串预检:没有广告标记的响应不做 JSON.parse，避免掉帧
+
+  notify('X去广告·命中接口', url.slice(0, 130));
+  notify('body 长度/开头', 'len=' + body.length + ' | ' + body.slice(0, 60));
+
+  // 子串预检：没有广告标记就不解析，避免掉帧
   if (!/promoted|promotion|ad_metadata|adMetadata|advertising_metadata|sponsored|已推广|广告|PromotedTweet/i.test(body)) {
+    notify('X去广告·未检出标记', '响应里没有 promoted 等关键词');
     return $done({});
   }
+
   var obj;
-  try { obj = JSON.parse(body); } catch (e) { return $done({}); }
+  try {
+    obj = JSON.parse(body);
+  } catch (e) {
+    notify('X去广告·JSON解析失败', String(e) + ' | 可能响应被压缩');
+    return $done({});
+  }
+
   var before = removed;
   try { walk(obj, 0); } catch (e) {}
-  // 一条都没删就原样放行，不重新序列化（保住 cursor / 正常推文字段）
-  if (removed === before) return $done({});
-  // console.log('[X去广告] 已过滤推广条目: ' + (removed - before));
+  var delta = removed - before;
+
+  if (delta === 0) {
+    notify('X去广告·未删条目', '有标记但没匹配到条目结构');
+    return $done({});
+  }
+  notify('X去广告·已过滤', '删除 ' + delta + ' 条推广');
   $done({ body: JSON.stringify(obj) });
 })();
